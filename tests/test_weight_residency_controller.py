@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).parents[1]
 spec = importlib.util.spec_from_file_location(
@@ -146,8 +147,74 @@ class StubEngine:
     def is_sleeping(self):
         return self.sleeping
 
-    def poke(self):
+    def poke(self, timeout=120):
         self.pokes += 1
+
+
+class PeerReleasePathTests(unittest.TestCase):
+    def test_derived_path_matches_the_worker_gate(self):
+        spec = importlib.util.spec_from_file_location(
+            'gate_path_under_test', ROOT / 'kvcached/integration/vllm/native_gate.py')
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        with patch.dict(os.environ, {'KVCACHED_NATIVE_DEVICE_KEY': ' shared-tp2 ',
+                                     'KVCACHED_NATIVE_HANDOFF_DIR': 'handoff-dir'}):
+            self.assertEqual(controller.resolve_peer_release_file(
+                'handoff-dir', ' shared-tp2 ', enabled=True), gate.handoff_path())
+
+    def test_explicit_file_overrides_derivation(self):
+        self.assertEqual(controller.resolve_peer_release_file(
+            'unused', None, explicit_path='explicit.json', enabled=True), 'explicit.json')
+
+    def test_derivation_is_opt_in_and_requires_a_device_key(self):
+        self.assertIsNone(controller.resolve_peer_release_file('unused', 'shared'))
+        with self.assertRaises(ValueError):
+            controller.resolve_peer_release_file('unused', None, enabled=True)
+
+
+class PeerReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.path = Path(self.directory) / 'peer.json'
+        self.llm = StubEngine('llm', {'running': 0, 'waiting': 0})
+        self.vlm = StubEngine('vlm', {'running': 0, 'waiting': 0})
+        self.llm.sleepable = self.vlm.sleepable = False
+        self.control = controller.Controller(
+            [self.llm, self.vlm], 'llm', 3, 3, .1,
+            peer_release_file=str(self.path))
+        self.path.write_text(json.dumps({'source_role': 'llm', 'ts': time.time()}))
+
+    def tearDown(self):
+        shutil.rmtree(self.directory)
+
+    def test_idle_peer_gets_a_step_without_enabling_weight_sleep(self):
+        self.control.tick()
+        self.assertEqual(self.llm.pokes, 0)
+        self.assertEqual(self.vlm.pokes, 1)
+        self.assertEqual(self.llm.posts + self.vlm.posts, [])
+        self.control.tick()
+        self.assertEqual(self.vlm.pokes, 1)
+
+    def test_busy_queued_or_sleeping_peer_is_not_nudged(self):
+        for metrics, sleeping in [({'running': 1}, False),
+                                  ({'waiting': 1}, False), ({}, True)]:
+            with self.subTest(metrics=metrics, sleeping=sleeping):
+                self.vlm.payload = metrics
+                self.vlm.sleeping = sleeping
+                self.control.tick()
+                self.assertEqual(self.vlm.pokes, 0)
+
+    def test_stale_or_unknown_request_is_ignored(self):
+        for request in [{'source_role': 'llm', 'ts': time.time() - 60},
+                        {'source_role': 'unknown', 'ts': time.time()}]:
+            self.path.write_text(json.dumps(request))
+            self.control.tick()
+        self.assertEqual(self.vlm.pokes, 0)
+
+    def test_dry_run_does_not_send_inference_requests(self):
+        self.control.dry_run = True
+        self.control.tick()
+        self.assertEqual(self.vlm.pokes, 0)
 
 
 class FakeWake:
@@ -198,7 +265,7 @@ class ControllerPressureTests(unittest.TestCase):
         vlm.payload["running"] = 0.0
         llm.payload = {"running": 0.0}
         subject.tick()
-        self.assertEqual(vlm.posts, ["/sleep?level=1"])
+        self.assertEqual(vlm.posts, ["/sleep?level=1&mode=wait"])
 
     def test_engine_activity_refreshes_the_awake_window(self):
         llm = StubEngine("llm", {"kv_usage": 0.5})
@@ -373,6 +440,141 @@ class EngineHttpTests(unittest.TestCase):
         self.assertEqual(self.engine.metrics(),
                          {"kv_usage": 0.42, "running": 3.0,
                           "capacity_waiting": 2.0})
+
+
+class SleepRaceTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {'KVCACHED_ADAPTIVE_HOLD': '0'})
+        env.start()
+        self.addCleanup(env.stop)
+        self.llm = StubEngine('llm', {'kv_usage': .5, 'running': 1})
+        self.llm.sleepable = False
+        self.vlm = StubEngine('vlm', {'running': 0, 'waiting': 0})
+        self.subject = controller.Controller(
+            [self.llm, self.vlm], 'llm', 2, 5, .3)
+        self.subject.last_use['vlm'] = -1e9
+
+    def test_idle_snapshot_uses_non_aborting_sleep(self):
+        self.subject.tick()
+        self.assertEqual(self.vlm.posts, ['/sleep?level=1&mode=wait'])
+
+    def test_hint_waits_for_inflight_sleep_then_wakes(self):
+        entered = threading.Event()
+        release = threading.Event()
+        done = threading.Event()
+        result = []
+
+        def post(path, timeout=300):
+            self.vlm.posts.append(path)
+            if path.startswith('/sleep'):
+                entered.set()
+                if not release.wait(2):
+                    raise TimeoutError('test did not release sleep')
+                self.vlm.sleeping = True
+            elif path == '/wake_up':
+                self.vlm.sleeping = False
+            return .1, '{}'
+
+        def hint():
+            result.append(self.subject.hint('vlm', timeout_s=1.5))
+            done.set()
+
+        self.vlm.post = post
+        tick_thread = threading.Thread(target=self.subject.tick, daemon=True)
+        hint_thread = threading.Thread(target=hint, daemon=True)
+        tick_thread.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            hint_thread.start()
+            self.assertFalse(done.wait(.05), 'hint returned before sleep completed')
+        finally:
+            release.set()
+            tick_thread.join(2)
+            if hint_thread.ident is not None:
+                hint_thread.join(2)
+        self.assertFalse(tick_thread.is_alive())
+        self.assertFalse(hint_thread.is_alive())
+        self.assertEqual(result, [True])
+        self.assertEqual(self.vlm.posts,
+                         ['/sleep?level=1&mode=wait', '/wake_up'])
+        self.assertFalse(self.subject.sleeping['vlm'])
+
+    def test_new_hint_after_idle_sample_cancels_sleep(self):
+        original = controller.should_sleep
+        calls = []
+
+        def select(**kwargs):
+            answer = original(**kwargs)
+            if not calls:
+                calls.append('snapshot')
+                self.assertTrue(self.subject.hint('vlm'))
+            return answer
+
+        with patch.object(controller, 'should_sleep', side_effect=select):
+            self.subject.tick()
+        self.assertEqual(self.vlm.posts, [])
+
+    def test_failed_sleep_does_not_leave_hints_blocked(self):
+        def fail(*args, **kwargs):
+            raise RuntimeError('sleep rejected')
+
+        self.vlm.post = fail
+        self.subject.tick()
+        self.assertEqual(self.subject._sleeping_inflight, set())
+        self.assertTrue(self.subject.hint('vlm', timeout_s=.1))
+
+
+class SleepObservationTests(unittest.TestCase):
+    def make(self):
+        llm = StubEngine('llm', {'kv_usage': 0.9})
+        llm.sleepable = False
+        vlm = StubEngine('vlm', {'running': 0, 'waiting': 0})
+        subject = controller.Controller(
+            [llm, vlm], pressure_from='llm', grace_s=0, hold_s=0,
+            kv_threshold=0.3)
+        subject.last_use['vlm'] = -1e9
+        return vlm, subject
+
+    def test_failed_activity_sample_does_not_sleep_the_engine(self):
+        vlm, subject = self.make()
+        with patch.object(vlm, 'metrics', side_effect=TimeoutError('busy API')):
+            subject.tick()
+        self.assertEqual(vlm.posts, [])
+
+    def test_missing_running_sample_does_not_imply_idle(self):
+        vlm, subject = self.make()
+        vlm.payload = {'kv_usage': 0.0}
+        subject.tick()
+        self.assertEqual(vlm.posts, [])
+
+    def test_adaptive_hold_protects_the_current_slow_wake(self):
+        clock = [100.0]
+        with patch.dict(os.environ, {
+            'KVCACHED_ADAPTIVE_HOLD': '1',
+            'KVCACHED_HOLD_MIN_S': '3',
+            'KVCACHED_HOLD_MAX_S': '20',
+        }), patch.object(controller.time, 'monotonic', side_effect=lambda: clock[0]):
+            vlm, subject = self.make()
+            vlm.sleeping = True
+            original_post = vlm.post
+
+            def slow_wake(path, timeout=300):
+                result = original_post(path, timeout)
+                if path == '/wake_up':
+                    clock[0] += 15.0
+                    vlm.sleeping = False
+                return result
+
+            vlm.post = slow_wake
+            self.assertTrue(subject.hint('vlm'))
+            self.assertEqual(subject.hold_by_target['vlm'], 6.0)
+            self.assertEqual(subject.hold_until['vlm'], 121.0)
+            clock[0] = 119.0
+            subject.tick()
+            self.assertEqual(vlm.posts, ['/wake_up'])
+            clock[0] = 122.0
+            subject.tick()
+            self.assertEqual(vlm.posts, ['/wake_up', '/sleep?level=1&mode=wait'])
 
 
 if __name__ == "__main__":

@@ -28,6 +28,19 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+def resolve_peer_release_file(directory, device_key, explicit_path=None,
+                              enabled=False):
+    """Opt in to the same per-device handoff path used by worker gates."""
+    if explicit_path:
+        return explicit_path
+    if not enabled:
+        return None
+    if not device_key or not device_key.strip():
+        raise ValueError('--enable-peer-release requires --device-key')
+    digest = hashlib.sha1(device_key.strip().encode()).hexdigest()[:12]
+    return os.path.join(directory, 'kvcached-native-handoff-%s.json' % digest)
+
+
 class ShrinkChannel:
     """Ask an engine to release pages before the peer is woken."""
 
@@ -215,7 +228,8 @@ class Engine:
 class Controller:
     def __init__(self, engines, pressure_from, grace_s, hold_s, kv_threshold,
                  dry_run=False, shrink=None, wake=None, wake_need_bytes=0,
-                 wake_retry_s=300.0, wake_wait_s=120.0, wake_defer_s=None):
+                 wake_retry_s=300.0, wake_wait_s=120.0, wake_defer_s=None,
+                 peer_release_file=None, peer_release_ttl_s=30.0):
         self.engines = {engine.name: engine for engine in engines}
         self.pressure_from = pressure_from
         self.grace_s = grace_s
@@ -255,6 +269,7 @@ class Controller:
         self.pending = {}        # target -> shrink generation
         self.pending_since = {}  # target -> monotonic start
         self._waking = set()     # targets with a wake flow in flight
+        self._sleeping_inflight = set()
         self.defer_until = {}    # target -> monotonic backoff after a deferral
         if wake_defer_s is None:
             try:
@@ -265,6 +280,17 @@ class Controller:
         else:
             self.wake_defer_s = float(wake_defer_s)
         self.lock = threading.Lock()
+        # Short micro-batch: hints that arrive inside the same window share one
+        # wake. Zero keeps the immediate-wake behaviour.
+        try:
+            self._hint_batch_s = max(0.0, float(os.getenv(
+                'KVCACHED_HINT_BATCH_S', '0')))
+        except ValueError:
+            self._hint_batch_s = 0.0
+        self._hint_batch_first = {}
+        self.peer_release_file = peer_release_file
+        self.peer_release_ttl_s = float(peer_release_ttl_s)
+        self._last_peer_nudge = {}
         self.last_use = {name: time.monotonic() for name in self.engines}
         self.hold_until = {name: 0.0 for name in self.engines}
         self.sleeping = {name: False for name in self.engines}
@@ -285,6 +311,43 @@ class Controller:
             self.log("nudge-failed", engine=engine.name,
                      error=repr(error)[:160])
 
+    def _service_peer_release(self):
+        """Give an idle, awake peer a scheduling step to release cold KV."""
+        if not self.peer_release_file:
+            return
+        try:
+            with open(self.peer_release_file, encoding='utf-8') as handle:
+                request = json.load(handle)
+            source = request.get('source_role')
+            age = time.time() - float(request.get('ts', 0))
+        except (OSError, ValueError, TypeError, AttributeError):
+            return
+        if source not in self.engines or age > self.peer_release_ttl_s:
+            return
+        for name, engine in self.engines.items():
+            if name == source:
+                continue
+            now = time.monotonic()
+            if now - self._last_peer_nudge.get(name, float('-inf')) < 1.0:
+                continue
+            try:
+                metrics = engine.metrics()
+                if (metrics.get('running', 0) > 0
+                        or metrics.get('waiting', 0) > 0
+                        or engine.is_sleeping()):
+                    continue
+                self._last_peer_nudge[name] = now
+                if self.dry_run:
+                    self.log('peer-nudge-dry-run', source=source, target=name)
+                    continue
+                started = time.monotonic()
+                engine.poke(timeout=10)
+                self.log('peer-nudge', source=source, target=name,
+                         seconds=round(time.monotonic() - started, 3))
+            except Exception as error:  # noqa: BLE001
+                self.log('peer-nudge-failed', source=source, target=name,
+                         error=repr(error)[:160])
+
     def hint(self, target, timeout_s=None):
         """Wake a sleeping peer before the request that needs it arrives.
 
@@ -296,6 +359,19 @@ class Controller:
         if engine is None or not engine.sleepable:
             self.log("hint-ignored", target=target)
             return False
+        if getattr(self, '_hint_batch_s', 0.0) > 0.0:
+            # Hold this hint for the remaining micro-batch window so nearby
+            # media requests share one shrink/wake cycle. The wait is bounded
+            # by the window and does not change the wake deadline below.
+            with self.lock:
+                now = time.monotonic()
+                first = self._hint_batch_first.get(target, now)
+                self._hint_batch_first[target] = first
+                wait_s = first + self._hint_batch_s - now
+            if wait_s > 0:
+                time.sleep(wait_s)
+            with self.lock:
+                self._hint_batch_first.pop(target, None)
         deadline = time.monotonic() + (self.wake_wait_s if timeout_s is None
                                        else timeout_s)
         while True:
@@ -313,6 +389,10 @@ class Controller:
         with self.lock:
             now = time.monotonic()
             self.last_use[target] = now
+            if target in self._sleeping_inflight:
+                # Do not acknowledge a hint while a previously chosen sleep
+                # can still pause/offload the engine after this check.
+                return None
             sleeping = self.sleeping[target]
             if not sleeping:
                 # The engine may have been put to sleep by another client.
@@ -474,9 +554,11 @@ class Controller:
         with self.lock:
             self.sleeping[target] = False
             self.defer_until.pop(target, None)
+            # Apply the new hold to this wake, not only the next one. The
+            # hint's last_use may already be old after a slow shrink/restore.
+            self._adapt_hold(target)
             self.hold_until[target] = (
                 time.monotonic() + self._hold_for(target))
-        self._adapt_hold(target)
         return True
 
     def _retry_pending(self):
@@ -518,6 +600,7 @@ class Controller:
 
     def tick(self):
         self._retry_pending()
+        self._service_peer_release()
         try:
             metrics = self.engines[self.pressure_from].metrics()
         except Exception as error:  # noqa: BLE001
@@ -532,8 +615,14 @@ class Controller:
                 continue
             try:
                 own = engine.metrics()
-            except Exception:
-                own = {}
+            except Exception as error:  # noqa: BLE001
+                self.log("sleep-metrics-failed", target=name,
+                         error=repr(error)[:160])
+                continue
+            if "running" not in own:
+                # An unavailable activity sample is not evidence of idleness.
+                self.log("sleep-metrics-unavailable", target=name)
+                continue
             running = int(own.get("running", 0))
             waiting = int(own.get("waiting", 0))
             with self.lock:
@@ -577,9 +666,26 @@ class Controller:
                 self.log("sleep-dry-run", target=name, kv_usage=kv_usage,
                          capacity_waiting=capacity_waiting)
                 continue
+            with self.lock:
+                # A hint may have arrived since the metrics/idle snapshot.
+                if (name in self._waking
+                        or name in self._sleeping_inflight
+                        or not should_sleep(
+                            now=time.monotonic(), last_use=self.last_use[name],
+                            hold_until=self.hold_until[name],
+                            grace_s=self.grace_s, hold_s=self._hold_for(name),
+                            running=running, waiting=waiting,
+                            kv_usage=kv_usage, kv_threshold=self.kv_threshold,
+                            sleeping=self.sleeping[name],
+                            capacity_waiting=capacity_waiting)):
+                    continue
+                self._sleeping_inflight.add(name)
             try:
-                seconds, _ = engine.post("/sleep?level=1")
+                # Metrics cannot exclude a request entering immediately after
+                # the idle sample. Drain it rather than abort its response.
+                seconds, _ = engine.post("/sleep?level=1&mode=wait")
                 self.log("sleep", target=name, seconds=seconds,
+                         mode="wait",
                          kv_usage=kv_usage,
                          capacity_waiting=capacity_waiting)
                 with self.lock:
@@ -588,6 +694,9 @@ class Controller:
             except Exception as error:  # noqa: BLE001
                 self.log("sleep-failed", target=name,
                          error=repr(error)[:160])
+            finally:
+                with self.lock:
+                    self._sleeping_inflight.discard(name)
 
 
 def make_handler(controller):
@@ -647,6 +756,11 @@ def main():
     parser.add_argument("--kv-threshold", type=float, default=0.6)
     parser.add_argument("--tick-s", type=float, default=5.0)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--peer-release-file", default=None,
+                        help="explicit peer-release JSON; overrides the derived path")
+    parser.add_argument("--enable-peer-release", action="store_true",
+                        help="derive peer-release JSON from --handoff-dir and --device-key")
+    parser.add_argument("--peer-release-ttl-s", type=float, default=30.0)
     parser.add_argument("--handoff-dir", default="/dev/shm")
     parser.add_argument("--device-key", default=None,
                         help="physical device id from KVCACHED_GENERIC_LAYOUT")
@@ -670,6 +784,14 @@ def main():
     parser.add_argument("--wake-window-s", type=float, default=60.0,
                         help="how long growth pauses while the peer wakes")
     args = parser.parse_args()
+    if args.device_key is not None:
+        args.device_key = args.device_key.strip()
+    try:
+        peer_release_file = resolve_peer_release_file(
+            args.handoff_dir, args.device_key, args.peer_release_file,
+            args.enable_peer_release)
+    except ValueError as error:
+        parser.error(str(error))
 
     engines = []
     by_name = {}
@@ -703,7 +825,9 @@ def main():
                             wake_need_bytes=args.wake_need_bytes,
                             wake_retry_s=args.wake_retry_s,
                             wake_wait_s=args.wake_wait_s,
-                            wake_defer_s=args.wake_defer_s)
+                            wake_defer_s=args.wake_defer_s,
+                            peer_release_file=peer_release_file,
+                            peer_release_ttl_s=args.peer_release_ttl_s)
     host, _, port = args.listen.partition(":")
     server = ThreadingHTTPServer((host or "127.0.0.1", int(port)),
                                  make_handler(controller))

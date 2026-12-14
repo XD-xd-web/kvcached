@@ -21,14 +21,26 @@ def executor_for(config):
 
 
 def _validate_serialized_single_dp(vllm_config):
+    import os
+
     parallel = vllm_config.parallel_config
+    allow_async = (
+        os.getenv("KVCACHED_NATIVE_ALLOW_ASYNC_SCHEDULING", "0") == "1"
+        and os.getenv("KVCACHED_NATIVE_CAPACITY") != "1"
+    )
+    async_ok = allow_async or not vllm_config.scheduler_config.async_scheduling
+    batches_ok = (
+        vllm_config.max_concurrent_batches >= 1
+        if allow_async
+        else vllm_config.max_concurrent_batches == 1
+    )
     if (
         parallel.data_parallel_size != 1
         or parallel.pipeline_parallel_size != 1
         or parallel.prefill_context_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
-        or vllm_config.scheduler_config.async_scheduling
-        or vllm_config.max_concurrent_batches != 1
+        or not async_ok
+        or not batches_ok
     ):
         raise ValueError(
             "Native capacity admission currently requires synchronous single-DP TP execution"

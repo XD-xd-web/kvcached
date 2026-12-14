@@ -16,10 +16,11 @@ import time
 
 _arena = None
 _owners = None
+_active_phys_cache = None
 
 
 def install(arena, owners):
-    global _arena, _owners
+    global _arena, _owners, _active_phys_cache
     if owners is None:
         # A worker registers before reshape publishes the owner table would
         # keep a permanent None here, and every idle reclaim would return 0
@@ -27,18 +28,69 @@ def install(arena, owners):
         raise ValueError('Native gate requires a validated owner table')
     _arena = arena
     _owners = owners
+    _active_phys_cache = None
     return _arena
 
 
 def clear():
-    global _arena, _owners
+    global _arena, _owners, _active_phys_cache
     _arena = None
     _owners = None
+    _active_phys_cache = None
     _restore_stats.update(attempted=0, succeeded=0, failed=0, failed_bytes=0)
+
+
+def layout_description():
+    if not installed():
+        raise ValueError('Native layout is not installed')
+    return dict(version=1, rank=0, **_owners.layout.describe())
 
 
 def installed():
     return _arena is not None and _owners is not None
+
+
+def active_physical_bytes():
+    """Physical pages that cannot be released by evicting every cold prefix.
+
+    Shared pages count once and remain charged when any request, native pin,
+    or non-transient execution still owns a block on them. Transient
+    ``async-drop-*`` fences only protect dropped pages from premature unmap
+    until the in-flight batch finishes and must not inflate admission/pressure
+    watermarks or trigger premature REUSE_MAPPED prefix overwrites.
+    """
+    global _active_phys_cache
+    if not installed():
+        return None
+    try:
+        rev = getattr(_owners, 'revision', None)
+        cache_key = (id(_owners), rev) if rev is not None else None
+        if (cache_key is not None and _active_phys_cache is not None
+                and _active_phys_cache[0] == cache_key):
+            return _active_phys_cache[1]
+        blocks = set()
+        for owner, pairs in _owners._owners.items():
+            if owner != 'prefix':
+                blocks.update(pairs)
+        for identity, (execution, _) in _owners._executions.items():
+            if not str(identity).startswith('async-drop-'):
+                blocks.update(execution)
+        layout = _owners.layout
+        block_pages = getattr(layout, '_pages_for_block', None)
+        if block_pages is not None:
+            pages = {key: set() for key in layout.storages}
+            for group, block in blocks:
+                for key, offsets in block_pages(group, block):
+                    pages[key].update(offsets)
+        else:
+            pages = layout.pages_for(blocks)
+        total = sum(len(offsets) * _arena.residency.storages[key].page_bytes
+                    for key, offsets in pages.items())
+        if cache_key is not None:
+            _active_phys_cache = (cache_key, total)
+        return total
+    except Exception:
+        return None
 
 
 def pressure(threshold=None):
@@ -347,6 +399,9 @@ def reclaim_excluding(block_ids):
     if _arena is None or _owners is None or not block_ids:
         return 0
     try:
+        collect = getattr(_owners, 'collect_completed', None)
+        if callable(collect):
+            collect()
         layout = _owners.layout
         pairs = [(group, block) for group in layout.groups for block in block_ids]
         required = _owners.required_pages_excluding(pairs)
@@ -354,6 +409,22 @@ def reclaim_excluding(block_ids):
     except Exception as error:
         print('KVCACHED_NATIVE_SHRINK_FAILED ' + repr(error)[:160], flush=True)
         return 0
+
+
+def reclaim_unowned(limit_bytes, block_ids=()):
+    """Bounded, fenced retirement; exclusions are logical owners, not pages."""
+    if _arena is None or _owners is None:
+        raise RuntimeError('Native owner table is unavailable')
+    collect = getattr(_owners, 'collect_completed', None)
+    if callable(collect):
+        collect()
+    if block_ids:
+        pairs = [(group, block) for group in _owners.layout.groups
+                 for block in block_ids]
+        required = _owners.required_pages_excluding(pairs)
+    else:
+        required = _owners.required_pages()
+    return int(_arena.reclaim_unowned(required, limit_bytes))
 
 
 def reclaim_idle():
@@ -365,6 +436,9 @@ def reclaim_idle():
     if _arena is None or _owners is None:
         return 0
     try:
+        collect = getattr(_owners, 'collect_completed', None)
+        if callable(collect):
+            collect()
         reclaimed = int(
             _arena.transition(_owners.required_pages())['reclaimed_bytes'])
     except Exception as error:

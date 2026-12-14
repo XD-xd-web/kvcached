@@ -245,13 +245,15 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(
             self.worker.native_arena.residency.status()["mapped_bytes"], 48)
 
-    def test_elastic_warmup_retires_the_dummy_mapping(self):
+    def test_elastic_warmup_retires_dummy_but_retains_owned_null_page(self):
         self.worker.native_capacity_enabled = False
         self.worker.native_elastic = True
         self.worker.native_arena.residency.ensure({"0": {16, 32}})
+        self.memory.data[0][0] = 93
         self.worker.compile_or_warm_up_model()
         self.assertEqual(
-            self.worker.native_arena.residency.status()["mapped_bytes"], 0)
+            self.worker.native_arena.residency.status()["mapped_bytes"], 16)
+        self.assertEqual(self.memory.data[0], {0: 93})
 
 
 if __name__ == "__main__":

@@ -126,6 +126,33 @@ class ExecutorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             namespace["NativeCapacityUniProcExecutor"](config)
 
+    def test_allow_async_scheduling_opt_in_permits_concurrent_batches_except_capacity(self):
+        import os
+        from unittest.mock import patch
+
+        config = self.config()
+        config.scheduler_config.async_scheduling = True
+        config.max_concurrent_batches = 2
+        # Default (flag off) still rejects async_scheduling.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KVCACHED_NATIVE_ALLOW_ASYNC_SCHEDULING", None)
+            with self.assertRaises(ValueError):
+                namespace["NativeCapacityExecutor"](config)
+        # Opt-in flag allows async_scheduling + max_concurrent_batches=2 in elastic mode.
+        with patch.dict(os.environ, {
+            "KVCACHED_NATIVE_ALLOW_ASYNC_SCHEDULING": "1",
+            "KVCACHED_NATIVE_CAPACITY": "0",
+        }):
+            executor = namespace["NativeCapacityExecutor"](config)
+            self.assertIs(namespace["executor_for"](config), executor)
+        # Capacity mode still requires synchronous execution even when opt-in is set.
+        with patch.dict(os.environ, {
+            "KVCACHED_NATIVE_ALLOW_ASYNC_SCHEDULING": "1",
+            "KVCACHED_NATIVE_CAPACITY": "1",
+        }):
+            with self.assertRaises(ValueError):
+                namespace["NativeCapacityExecutor"](config)
+
 
 if __name__ == "__main__":
     unittest.main()

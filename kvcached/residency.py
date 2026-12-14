@@ -13,8 +13,8 @@ the kernels that previously consumed its state.
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
-from collections import OrderedDict
+from dataclasses import asdict, dataclass
+from collections import Counter, OrderedDict
 from itertools import product
 from math import prod
 from typing import Callable, Iterable, Mapping
@@ -154,6 +154,11 @@ class Layout:
         if represented != self.storages.keys():
             raise ValueError("Every allocation requires an explicit ownership description")
 
+    def describe(self):
+        """Serializable immutable geometry; contains no owner or mapping state."""
+        return dict(storages=[asdict(s) for s in self.storages.values()],
+                    spans=[asdict(s) for s in self.spans])
+
     def validate_blocks(self, blocks: Iterable[tuple[int, int]]) -> frozenset[tuple[int, int]]:
         result = frozenset(blocks)
         for group, block in result:
@@ -223,6 +228,11 @@ class ResidencyOwners:
         self.revision = 0
         self._pages_revision = -1
         self._pages = None
+        self._delta_revision = -1
+        self._pair_refs = None
+        self._page_refs = None
+        self.incremental_rebuilds = 0
+        self.incremental_updates = 0
 
     @staticmethod
     def _check_owner(owner: str) -> None:
@@ -248,21 +258,151 @@ class ResidencyOwners:
             self._owners = current
             self.revision += 1
 
+    def _ensure_page_refcounts(self):
+        if self._delta_revision == self.revision:
+            return
+        pairs = Counter(pair for blocks in self._owners.values() for pair in blocks)
+        for execution, _ in self._executions.values():
+            pairs.update(execution)
+        pages = {key: Counter() for key in self.layout.storages}
+        block_pages = self.layout._pages_for_block
+        for group, block in pairs:
+            for key, offsets in block_pages(group, block):
+                pages[key].update(offsets)
+        required = {key: frozenset(counts) for key, counts in pages.items()}
+        self._pair_refs, self._page_refs = pairs, pages
+        self._pages, self._pages_revision = required, self.revision
+        self._delta_revision = self.revision
+        self.incremental_rebuilds += 1
+
+    def _apply_pair_delta(self, pair_delta: Mapping[tuple[int, int], int],
+                          *, new_owners=None) -> None:
+        """Apply a validated pair reference-count delta incrementally."""
+        page_delta = {key: Counter() for key in self.layout.storages}
+        new_pair_counts = {}
+        block_pages = self.layout._pages_for_block
+        for pair, delta in pair_delta.items():
+            if not delta:
+                continue
+            before = self._pair_refs.get(pair, 0)
+            after = before + delta
+            if after < 0:
+                raise ValueError('Negative logical block reference count')
+            new_pair_counts[pair] = after
+            if bool(before) != bool(after):
+                direction = 1 if after else -1
+                for key, offsets in block_pages(pair[0], pair[1]):
+                    for offset in offsets:
+                        page_delta[key][offset] += direction
+        required = dict(self._pages)
+        new_page_counts = {}
+        for key, changes in page_delta.items():
+            changed = None
+            for offset, delta in changes.items():
+                if not delta:
+                    continue
+                before = self._page_refs[key].get(offset, 0)
+                after = before + delta
+                if after < 0:
+                    raise ValueError('Negative physical page reference count')
+                new_page_counts[key, offset] = after
+                if bool(before) != bool(after):
+                    if changed is None:
+                        changed = set(required[key])
+                    if after:
+                        changed.add(offset)
+                    else:
+                        changed.remove(offset)
+            if changed is not None:
+                required[key] = frozenset(changed)
+        # No owner/page changes become visible until every part validates.
+        if new_owners is not None:
+            self._owners = new_owners
+        for pair, count in new_pair_counts.items():
+            if count:
+                self._pair_refs[pair] = count
+            else:
+                self._pair_refs.pop(pair)
+        for (key, offset), count in new_page_counts.items():
+            if count:
+                self._page_refs[key][offset] = count
+            else:
+                self._page_refs[key].pop(offset)
+        self.revision += 1
+        self._pages, self._pages_revision = required, self.revision
+        self._delta_revision = self.revision
+        self.incremental_updates += 1
+
+    def apply_delta(self, added: Mapping[str, Iterable[tuple[int, int]]],
+                    removed: Mapping[str, Iterable[tuple[int, int]]]) -> None:
+        """Atomically update owners and physical-page reference counts.
+
+        A page is required while any logical block (including another owner
+        or unfinished execution) still touches it. Legacy replacement
+        invalidates the incremental cache and rebuilds it on the next
+        nonempty update. This method never maps or unmaps memory.
+        """
+        if not added and not removed:
+            return
+        for owner in (*added, *removed):
+            self._check_owner(owner)
+        gains = {key: self.layout.validate_blocks(value) for key, value in added.items()}
+        drops = {key: self.layout.validate_blocks(value) for key, value in removed.items()}
+        current = self._owners.copy()
+        pair_delta = Counter()
+        for key in gains.keys() | drops.keys():
+            before = self._owners.get(key, frozenset())
+            take, release = gains.get(key, frozenset()), drops.get(key, frozenset())
+            if take & release or take & before or not release <= before:
+                raise ValueError('Ownership delta disagrees with its baseline')
+            after = (before - release) | take
+            if after != before:
+                current[key] = after
+                pair_delta.update(take)
+                pair_delta.subtract(release)
+        if current == self._owners:
+            return
+        self._ensure_page_refcounts()
+        self._apply_pair_delta(pair_delta, new_owners=current)
+
     def begin_execution(self, identity: str, blocks: Iterable[tuple[int, int]],
                         completed: Callable[[], bool]) -> None:
         self._check_owner(identity)
         if identity in self._executions or not callable(completed):
             raise ValueError("Execution identity must be unique and completion callable")
-        self._executions[identity] = (self.layout.validate_blocks(blocks), completed)
-        self.revision += 1
+        validated = self.layout.validate_blocks(blocks)
+        if self._delta_revision == self.revision:
+            self._executions[identity] = (validated, completed)
+            if validated:
+                self._apply_pair_delta({pair: 1 for pair in validated})
+            else:
+                self.revision += 1
+                self._pages_revision = self.revision
+                self._delta_revision = self.revision
+        else:
+            self._executions[identity] = (validated, completed)
+            self.revision += 1
 
     def collect_completed(self) -> int:
         # Query all fences before mutating the ledger; a failed query leaves
         # every execution protected, including those queried earlier.
         done = [key for key, (_, completed) in self._executions.items() if completed()]
-        for key in done:
-            del self._executions[key]
-        if done:
+        if not done:
+            return 0
+        if self._delta_revision == self.revision:
+            pair_delta = Counter()
+            for key in done:
+                blocks, _ = self._executions.pop(key)
+                pair_delta.subtract(blocks)
+            if pair_delta:
+                self._apply_pair_delta(pair_delta)
+            else:
+                self.revision += 1
+                self._pages_revision = self.revision
+                self._delta_revision = self.revision
+        else:
+            for key in done:
+                del self._executions[key]
             self.revision += 1
         return len(done)
 

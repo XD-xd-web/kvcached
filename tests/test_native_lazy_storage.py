@@ -147,6 +147,47 @@ class LazyStorageTests(unittest.TestCase):
         finally:
             del os.environ["KVCACHED_NATIVE_RETIRE_ASYNC"]
 
+    def test_bounded_reclaim_preserves_shared_active_and_prefix_pages(self):
+        arena, memory = self.arena(True)
+        arena.allocate(128)
+        arena.ensure({'0': {0, 16, 32, 48}})
+        memory.data[0][0], memory.data[0][16] = 93, 77
+        # Two logical blocks share page 0; page 16 belongs to a cold prefix.
+        owners = residency.ResidencyOwners(residency.Layout(
+            [residency.Storage('0', 128, 16)],
+            [residency.BlockSpan('0', 0, 0, 8, 8, 16)]))
+        owners.replace({'requests': [(0, 1)], 'prefix': [(0, 2)]})
+        fences = []
+        arena._complete = lambda: fences.append('fenced')
+        self.assertEqual(arena.reclaim_unowned(owners.required_pages(), 16), 16)
+        self.assertEqual(fences, ['fenced'])
+        self.assertEqual(memory.data[0], {0: 93, 16: 77, 48: 0})
+        self.assertEqual(arena.reclaim_unowned(owners.required_pages(), 16), 16)
+        self.assertEqual(memory.data[0], {0: 93, 16: 77})
+        self.assertIsNone(arena._retire_thread)
+        self.assertEqual(arena.reclaim_unowned(owners.required_pages(), 16), 0)
+        self.assertEqual(len(fences), 2)
+
+    def test_bounded_reclaim_rejects_incomplete_owner_snapshot(self):
+        arena, memory = self.arena(True)
+        arena.allocate(32)
+        arena.ensure({'0': {0, 16}})
+        with self.assertRaises(ValueError):
+            arena.reclaim_unowned({}, 16)
+        self.assertEqual(set(memory.data[0]), {0, 16})
+
+    def test_bounded_reclaim_fence_failure_releases_no_page(self):
+        arena, memory = self.arena(True)
+        arena.allocate(32)
+        arena.ensure({'0': {0, 16}})
+        def fail():
+            raise RuntimeError('device fault')
+        arena._complete = fail
+        with self.assertRaisesRegex(RuntimeError, 'device fault'):
+            arena.reclaim_unowned({'0': {0}}, 16)
+        self.assertEqual(set(memory.data[0]), {0, 16})
+        self.assertTrue(arena.residency.poisoned)
+
     def test_background_reclaimer_retires_pages_that_lost_their_owner(self):
         os.environ["KVCACHED_NATIVE_RETIRE_ASYNC"] = "1"
         os.environ["KVCACHED_NATIVE_RETIRE_UTILIZATION"] = "0"

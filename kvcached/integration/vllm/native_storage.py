@@ -37,8 +37,20 @@ def _plan_one_page(storage_bytes, block_bytes, granularity, group_units,
     tensors alone understates the model-level granularity.
     """
     gran = max(1, int(granularity))
-    if storage_bytes <= 0 or block_bytes <= 0 or block_bytes < gran:
+    if storage_bytes <= 0 or block_bytes <= 0:
         return gran
+    if block_bytes < gran:
+        # Exact sub-granularity divisors (e.g. 64 KiB-1 MiB linear states)
+        # already pack cleanly inside one VMM page; promoting them would
+        # over-pack unrelated logical blocks onto one physical page.
+        if gran % block_bytes == 0:
+            return gran
+        # Misaligned sub-granularity strides (e.g. 1.125 MiB in Qwen3.6 TP=2)
+        # straddle 2 MiB boundaries; align to lcm(block_bytes, gran) when small.
+        unit = _lcm(block_bytes, gran)
+        if unit > cap_bytes or unit > storage_bytes or unit // block_bytes > 32:
+            return gran
+        return unit
     unit = _lcm(block_bytes, gran)
     if unit > cap_bytes or unit > storage_bytes:
         return gran
@@ -437,6 +449,21 @@ class NativeStorageArena:
             if total >= limit:
                 break
         return chunk
+
+    def reclaim_unowned(self, required, limit_bytes):
+        """Retire a bounded batch at a serialized scheduler boundary.
+
+        Keep every current owner, including cached prefixes and shared pages.
+        This path never maps pages or starts a background retirement thread.
+        PhysicalResidency.reclaim fences prior device work before unmapping.
+        """
+        if type(limit_bytes) is not int or limit_bytes <= 0:
+            raise ValueError('Retirement limit must be a positive integer')
+        with self._lock:
+            required = self.residency._validate(required)
+            chunk = self._select_retire_chunk(required, limit_bytes)
+            return self._timed('reclaim_unowned', self.residency.reclaim,
+                               required, chunk)
 
     def offload_pages(self, pages=None, budget_bytes=None):
         """Copy selected KV pages to pinned host memory and release them.
